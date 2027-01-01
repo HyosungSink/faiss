@@ -7,7 +7,9 @@
 
 #include <faiss/gpu/GpuCloner.h>
 #include <faiss/impl/FaissAssert.h>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <typeinfo>
 
 #include <faiss/gpu/StandardGpuResources.h>
@@ -152,7 +154,7 @@ Index* ToGpuCloner::clone_Index(const Index* index) {
         config.useFloat16 = true;
         FAISS_THROW_IF_MSG(
                 use_cuvs, "this type of index is not implemented for cuVS");
-        GpuIndexFlat* gif = new GpuIndexFlat(
+        auto gif = std::make_unique<GpuIndexFlat>(
                 provider, index->d, index->metric_type, config);
         // transfer data by blocks
         idx_t bs = 1024 * 1024;
@@ -163,7 +165,7 @@ Index* ToGpuCloner::clone_Index(const Index* index) {
             gif->add(i1 - i0, buffer.data());
         }
         assert(gif->getNumVecs() == index->ntotal);
-        return gif;
+        return gif.release();
     } else if (auto ifl = dynamic_cast<const faiss::IndexIVFFlat*>(index)) {
         GpuIndexIVFFlatConfig config;
         config.device = device;
@@ -173,14 +175,14 @@ Index* ToGpuCloner::clone_Index(const Index* index) {
         config.allowCpuCoarseQuantizer = allowCpuCoarseQuantizer;
         config.deterministic_tie_break = deterministic_tie_break;
 
-        GpuIndexIVFFlat* res = new GpuIndexIVFFlat(
+        auto res = std::make_unique<GpuIndexIVFFlat>(
                 provider, ifl->d, ifl->nlist, ifl->metric_type, config);
         if (reserveVecs > 0 && ifl->ntotal == 0) {
             res->reserveMemory(reserveVecs);
         }
 
         res->copyFrom(ifl);
-        return res;
+        return res.release();
     } else if (
             auto ifl = dynamic_cast<const faiss::IndexIVFScalarQuantizer*>(
                     index)) {
@@ -192,7 +194,7 @@ Index* ToGpuCloner::clone_Index(const Index* index) {
         config.allowCpuCoarseQuantizer = allowCpuCoarseQuantizer;
         config.deterministic_tie_break = deterministic_tie_break;
 
-        GpuIndexIVFScalarQuantizer* res = new GpuIndexIVFScalarQuantizer(
+        auto res = std::make_unique<GpuIndexIVFScalarQuantizer>(
                 provider,
                 ifl->d,
                 ifl->nlist,
@@ -205,7 +207,7 @@ Index* ToGpuCloner::clone_Index(const Index* index) {
         }
 
         res->copyFrom(ifl);
-        return res;
+        return res.release();
     } else if (auto ipq = dynamic_cast<const faiss::IndexIVFPQ*>(index)) {
         if (verbose) {
             printf("  IndexIVFPQ size %ld -> GpuIndexIVFPQ "
@@ -228,13 +230,13 @@ Index* ToGpuCloner::clone_Index(const Index* index) {
         config.allowCpuCoarseQuantizer = allowCpuCoarseQuantizer;
         config.deterministic_tie_break = deterministic_tie_break;
 
-        GpuIndexIVFPQ* res = new GpuIndexIVFPQ(provider, ipq, config);
+        auto res = std::make_unique<GpuIndexIVFPQ>(provider, ipq, config);
 
         if (reserveVecs > 0 && ipq->ntotal == 0) {
             res->reserveMemory(reserveVecs);
         }
 
-        return res;
+        return res.release();
     }
 #if defined USE_NVIDIA_CUVS
     else if (auto icg = dynamic_cast<const faiss::IndexHNSWCagra*>(index)) {
@@ -358,86 +360,107 @@ Index* ToGpuClonerMultiple::clone_Index_to_shards(const Index* index) {
         }
     }
 
-    std::vector<faiss::Index*> shards(n);
+    std::vector<std::unique_ptr<faiss::Index>> shards(n);
+    std::exception_ptr eptr;
+    std::mutex eptr_mutex;
 
 #pragma omp parallel for
     for (idx_t i = 0; i < n; i++) {
-        // make a shallow copy
-        if (reserveVecs) {
-            sub_cloners[i].reserveVecs = (reserveVecs + n - 1) / n;
-        }
-        // note: const_casts here are harmless because the indexes build here
-        // are short-lived, translated immediately to GPU indexes.
-        if (index_ivfpq) {
-            faiss::IndexIVFPQ idx2(
-                    const_cast<Index*>(quantizer),
-                    index_ivfpq->d,
-                    index_ivfpq->nlist,
-                    index_ivfpq->pq.M,
-                    index_ivfpq->pq.nbits);
-            idx2.metric_type = index_ivfpq->metric_type;
-            idx2.pq = index_ivfpq->pq;
-            idx2.nprobe = index_ivfpq->nprobe;
-            idx2.use_precomputed_table = 0;
-            idx2.is_trained = index->is_trained;
-            copy_ivf_shard(index_ivfpq, &idx2, n, i);
-            shards[i] = sub_cloners[i].clone_Index(&idx2);
-        } else if (index_ivfflat) {
-            faiss::IndexIVFFlat idx2(
-                    const_cast<Index*>(quantizer),
-                    index->d,
-                    index_ivfflat->nlist,
-                    index_ivfflat->metric_type);
-            idx2.nprobe = index_ivfflat->nprobe;
-            idx2.is_trained = index->is_trained;
-            copy_ivf_shard(index_ivfflat, &idx2, n, i);
-            shards[i] = sub_cloners[i].clone_Index(&idx2);
-        } else if (index_ivfsq) {
-            faiss::IndexIVFScalarQuantizer idx2(
-                    const_cast<Index*>(quantizer),
-                    index->d,
-                    index_ivfsq->nlist,
-                    index_ivfsq->sq.qtype,
-                    index_ivfsq->metric_type,
-                    index_ivfsq->by_residual);
+        try {
+            // make a shallow copy
+            if (reserveVecs) {
+                sub_cloners[i].reserveVecs = (reserveVecs + n - 1) / n;
+            }
+            // note: const_casts here are harmless because the indexes build
+            // here are short-lived, translated immediately to GPU indexes.
+            if (index_ivfpq) {
+                faiss::IndexIVFPQ idx2(
+                        const_cast<Index*>(quantizer),
+                        index_ivfpq->d,
+                        index_ivfpq->nlist,
+                        index_ivfpq->pq.M,
+                        index_ivfpq->pq.nbits);
+                idx2.metric_type = index_ivfpq->metric_type;
+                idx2.pq = index_ivfpq->pq;
+                idx2.nprobe = index_ivfpq->nprobe;
+                idx2.use_precomputed_table = 0;
+                idx2.is_trained = index->is_trained;
+                copy_ivf_shard(index_ivfpq, &idx2, n, i);
+                shards[i].reset(sub_cloners[i].clone_Index(&idx2));
+            } else if (index_ivfflat) {
+                faiss::IndexIVFFlat idx2(
+                        const_cast<Index*>(quantizer),
+                        index->d,
+                        index_ivfflat->nlist,
+                        index_ivfflat->metric_type);
+                idx2.nprobe = index_ivfflat->nprobe;
+                idx2.is_trained = index->is_trained;
+                copy_ivf_shard(index_ivfflat, &idx2, n, i);
+                shards[i].reset(sub_cloners[i].clone_Index(&idx2));
+            } else if (index_ivfsq) {
+                faiss::IndexIVFScalarQuantizer idx2(
+                        const_cast<Index*>(quantizer),
+                        index->d,
+                        index_ivfsq->nlist,
+                        index_ivfsq->sq.qtype,
+                        index_ivfsq->metric_type,
+                        index_ivfsq->by_residual);
 
-            idx2.nprobe = index_ivfsq->nprobe;
-            idx2.is_trained = index->is_trained;
-            idx2.sq = index_ivfsq->sq;
-            copy_ivf_shard(index_ivfsq, &idx2, n, i);
-            shards[i] = sub_cloners[i].clone_Index(&idx2);
-        } else if (index_flat) {
-            faiss::IndexFlat idx2(index->d, index->metric_type);
-            shards[i] = sub_cloners[i].clone_Index(&idx2);
-            if (index->ntotal > 0) {
-                idx_t i0 = index->ntotal * i / n;
-                idx_t i1 = index->ntotal * (i + 1) / n;
-                shards[i]->add(i1 - i0, index_flat->get_xb() + i0 * index->d);
+                idx2.nprobe = index_ivfsq->nprobe;
+                idx2.is_trained = index->is_trained;
+                idx2.sq = index_ivfsq->sq;
+                copy_ivf_shard(index_ivfsq, &idx2, n, i);
+                shards[i].reset(sub_cloners[i].clone_Index(&idx2));
+            } else if (index_flat) {
+                faiss::IndexFlat idx2(index->d, index->metric_type);
+                shards[i].reset(sub_cloners[i].clone_Index(&idx2));
+                if (index->ntotal > 0) {
+                    idx_t i0 = index->ntotal * i / n;
+                    idx_t i1 = index->ntotal * (i + 1) / n;
+                    shards[i]->add(
+                            i1 - i0, index_flat->get_xb() + i0 * index->d);
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(eptr_mutex);
+            if (!eptr) {
+                eptr = std::current_exception();
             }
         }
     }
 
+    if (eptr) {
+        std::rethrow_exception(eptr);
+    }
+
     bool successive_ids = index_flat != nullptr;
-    faiss::IndexShards* res;
+    std::unique_ptr<faiss::IndexShards> res;
     if (common_ivf_quantizer && index_ivf) {
-        this->shard = false;
-        Index* common_quantizer = clone_Index(index_ivf->quantizer);
-        this->shard = true;
-        IndexShardsIVF* idx = new faiss::IndexShardsIVF(
-                common_quantizer, index_ivf->nlist, true, false);
+        ToGpuClonerMultiple quantizer_cloner(sub_cloners, *this);
+        quantizer_cloner.shard = false;
+        std::unique_ptr<Index> common_quantizer(
+                quantizer_cloner.clone_Index(index_ivf->quantizer));
+        auto idx = std::make_unique<faiss::IndexShardsIVF>(
+                common_quantizer.get(), index_ivf->nlist, true, false);
+        common_quantizer.release();
         idx->own_fields = true;
-        idx->own_indices = true;
-        res = idx;
+        idx->own_indices = false;
+        res = std::move(idx);
     } else {
-        res = new faiss::IndexShards(index->d, true, successive_ids);
-        res->own_indices = true;
+        res = std::make_unique<faiss::IndexShards>(
+                index->d, true, successive_ids);
+        res->own_indices = false;
     }
 
     for (int i = 0; i < n; i++) {
-        res->add_shard(shards[i]);
+        res->add_shard(shards[i].get());
+    }
+    res->own_indices = true;
+    for (auto& shard_ptr : shards) {
+        shard_ptr.release();
     }
     FAISS_ASSERT(index->ntotal == res->ntotal);
-    return res;
+    return res.release();
 }
 
 Index* ToGpuClonerMultiple::clone_Index(const Index* index) {
@@ -451,12 +474,21 @@ Index* ToGpuClonerMultiple::clone_Index(const Index* index) {
         dynamic_cast<const IndexIVFScalarQuantizer*>(index) ||
         dynamic_cast<const IndexIVFPQ*>(index)) {
         if (!shard) {
-            IndexReplicas* res = new IndexReplicas();
+            auto res = std::make_unique<IndexReplicas>();
+            res->own_indices = false;
+            std::vector<std::unique_ptr<faiss::Index>> replicas;
+            replicas.reserve(sub_cloners.size());
             for (auto& sub_cloner : sub_cloners) {
-                res->addIndex(sub_cloner.clone_Index(index));
+                auto replica = std::unique_ptr<faiss::Index>(
+                        sub_cloner.clone_Index(index));
+                res->addIndex(replica.get());
+                replicas.push_back(std::move(replica));
             }
             res->own_indices = true;
-            return res;
+            for (auto& replica : replicas) {
+                replica.release();
+            }
+            return res.release();
         } else {
             return clone_Index_to_shards(index);
         }
@@ -466,8 +498,10 @@ Index* ToGpuClonerMultiple::clone_Index(const Index* index) {
                    "will be valid only for search k=1\n");
         }
         const ProductQuantizer& pq = miq->pq;
-        IndexSplitVectors* splitv = new IndexSplitVectors(pq.d, true);
-        splitv->own_fields = true;
+        auto splitv = std::make_unique<IndexSplitVectors>(pq.d, true);
+        splitv->own_fields = false;
+        std::vector<std::unique_ptr<Index>> sub_indexes;
+        sub_indexes.reserve(pq.M);
 
         for (int m = 0; m < pq.M; m++) {
             // which GPU(s) will be assigned to this sub-quantizer
@@ -482,10 +516,15 @@ Index* ToGpuClonerMultiple::clone_Index(const Index* index) {
             ToGpuClonerMultiple cm(sub_cloners_2, *this);
             IndexFlatL2 idxc(pq.dsub);
             idxc.add(pq.ksub, pq.centroids.data() + m * pq.d * pq.ksub);
-            Index* idx2 = cm.clone_Index(&idxc);
-            splitv->add_sub_index(idx2);
+            auto idx2 = std::unique_ptr<Index>(cm.clone_Index(&idxc));
+            splitv->add_sub_index(idx2.get());
+            sub_indexes.push_back(std::move(idx2));
         }
-        return splitv;
+        splitv->own_fields = true;
+        for (auto& sub_idx : sub_indexes) {
+            sub_idx.release();
+        }
+        return splitv.release();
     } else {
         return Cloner::clone_Index(index);
     }

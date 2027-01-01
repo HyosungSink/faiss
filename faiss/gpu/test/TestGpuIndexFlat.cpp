@@ -7,12 +7,14 @@
 
 #include <faiss/Clustering.h>
 #include <faiss/IndexFlat.h>
+#include <faiss/gpu/GpuCloner.h>
 #include <faiss/gpu/GpuIndexFlat.h>
 #include <faiss/gpu/GpuIndexIVFFlat.h>
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/gpu/impl/IndexUtils.h>
 #include <faiss/gpu/test/TestUtils.h>
 #include <faiss/gpu/utils/DeviceUtils.h>
+#include <faiss/impl/FaissException.h>
 #include <faiss/impl/IDSelector.h>
 #include <faiss/utils/fp16.h>
 #include <gtest/gtest.h>
@@ -1021,6 +1023,117 @@ TEST(TestGpuIndexFlat, LargeHostCopyRoundTrip) {
         EXPECT_EQ(firstDiff, out.size()) << "numVecs " << numVecs;
     }
 }
+
+#if defined USE_NVIDIA_CUVS
+void testCuvsUnsupportedMetric(
+        faiss::MetricType metric,
+        const char* expectedMetric) {
+    faiss::gpu::StandardGpuResources res;
+    res.noTempMemory();
+
+    faiss::gpu::GpuIndexFlatConfig config;
+    config.device = 0;
+    config.use_cuvs = true;
+
+    const int dim = 16;
+    auto checkMsg = [&](const faiss::FaissException& ex) {
+        std::string msg(ex.what());
+        EXPECT_NE(msg.find(expectedMetric), std::string::npos) << msg;
+        EXPECT_NE(msg.find("cuVS"), std::string::npos) << msg;
+    };
+
+    try {
+        faiss::gpu::GpuIndexFlat gpuIndex(&res, dim, metric, config);
+        FAIL() << "Expected FaissException for " << expectedMetric;
+    } catch (const faiss::FaissException& ex) {
+        checkMsg(ex);
+    }
+
+    faiss::IndexFlat cpuIndex(dim, metric);
+    try {
+        faiss::gpu::GpuIndexFlat gpuIndex(&res, &cpuIndex, config);
+        FAIL() << "Expected FaissException for " << expectedMetric;
+    } catch (const faiss::FaissException& ex) {
+        checkMsg(ex);
+    }
+}
+
+TEST(TestCuvsGpuIndexFlat, UnsupportedMetricBrayCurtis) {
+    testCuvsUnsupportedMetric(
+            faiss::MetricType::METRIC_BrayCurtis, "BrayCurtis");
+}
+
+TEST(TestCuvsGpuIndexFlat, UnsupportedMetricJaccard) {
+    testCuvsUnsupportedMetric(faiss::MetricType::METRIC_Jaccard, "Jaccard");
+}
+
+TEST(TestCuvsGpuIndexFlat, UnsupportedMetricNaNEuclidean) {
+    testCuvsUnsupportedMetric(
+            faiss::MetricType::METRIC_NaNEuclidean, "NaNEuclidean");
+}
+
+TEST(TestCuvsGpuIndexFlat, UnsupportedMetricGower) {
+    testCuvsUnsupportedMetric(faiss::MetricType::METRIC_GOWER, "Gower");
+}
+
+TEST(TestCuvsGpuIndexFlat, CopyFromUnsupportedMetricPreservesState) {
+    faiss::gpu::StandardGpuResources res;
+    res.noTempMemory();
+
+    faiss::gpu::GpuIndexFlatConfig config;
+    config.device = 0;
+    config.use_cuvs = true;
+
+    const int dim = 16;
+    const int numVecs = 32;
+    const int k = 4;
+    auto vecs = faiss::gpu::randVecs(numVecs, dim);
+    auto queries = faiss::gpu::randVecs(3, dim);
+
+    faiss::gpu::GpuIndexFlat gpuIndex(
+            &res, dim, faiss::MetricType::METRIC_L2, config);
+    gpuIndex.add(numVecs, vecs.data());
+
+    std::vector<float> refDist(3 * k);
+    std::vector<faiss::idx_t> refInd(3 * k);
+    gpuIndex.search(3, queries.data(), k, refDist.data(), refInd.data());
+
+    faiss::IndexFlat badCpu(dim, faiss::MetricType::METRIC_BrayCurtis);
+    badCpu.add(numVecs, vecs.data());
+    EXPECT_THROW(gpuIndex.copyFrom(&badCpu), faiss::FaissException);
+
+    EXPECT_EQ(gpuIndex.metric_type, faiss::MetricType::METRIC_L2);
+    EXPECT_EQ(gpuIndex.d, dim);
+    EXPECT_EQ(gpuIndex.ntotal, numVecs);
+
+    std::vector<float> afterDist(3 * k);
+    std::vector<faiss::idx_t> afterInd(3 * k);
+    gpuIndex.search(3, queries.data(), k, afterDist.data(), afterInd.data());
+    EXPECT_EQ(afterDist, refDist);
+    EXPECT_EQ(afterInd, refInd);
+}
+
+TEST(TestCuvsGpuIndexFlat, ReplicasCloneUnsupportedMetricThrows) {
+    faiss::gpu::StandardGpuResources res0;
+    faiss::gpu::StandardGpuResources res1;
+    res0.noTempMemory();
+    res1.noTempMemory();
+
+    const int dim = 16;
+    faiss::IndexFlat cpuIndex(dim, faiss::MetricType::METRIC_BrayCurtis);
+    auto vecs = faiss::gpu::randVecs(16, dim);
+    cpuIndex.add(16, vecs.data());
+
+    std::vector<faiss::gpu::GpuResourcesProvider*> provs = {&res0, &res1};
+    std::vector<int> devs = {0, 0};
+    faiss::gpu::GpuMultipleClonerOptions co;
+    co.shard = false;
+    co.use_cuvs = true;
+
+    faiss::gpu::ToGpuClonerMultiple cloner(provs, devs, co);
+    EXPECT_THROW(cloner.clone_Index(&cpuIndex), faiss::FaissException);
+}
+#endif
 
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);

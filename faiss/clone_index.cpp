@@ -337,25 +337,27 @@ Index* Cloner::clone_Index(const Index* index) {
     } else if (
             const IndexPreTransform* ipt =
                     dynamic_cast<const IndexPreTransform*>(index)) {
-        IndexPreTransform* res = new IndexPreTransform();
+        auto res = std::make_unique<IndexPreTransform>();
         res->d = ipt->d;
         res->ntotal = ipt->ntotal;
         res->is_trained = ipt->is_trained;
         res->metric_type = ipt->metric_type;
         res->metric_arg = ipt->metric_arg;
+        res->own_fields = true;
 
         res->index = clone_Index(ipt->index);
         for (size_t i = 0; i < ipt->chain.size(); i++) {
             res->chain.push_back(clone_VectorTransform(ipt->chain[i]));
         }
-        res->own_fields = true;
-        return res;
+        return res.release();
     } else if (
             const IndexIDMap* idmap = dynamic_cast<const IndexIDMap*>(index)) {
-        IndexIDMap* res = clone_IndexIDMap(idmap);
-        res->own_fields = true;
+        std::unique_ptr<IndexIDMap> res(clone_IndexIDMap(idmap));
+        res->own_fields = false;
+        res->index = nullptr;
         res->index = clone_Index(idmap->index);
-        return res;
+        res->own_fields = true;
+        return res.release();
     } else if (const IndexHNSW* ihnsw = dynamic_cast<const IndexHNSW*>(index)) {
         IndexHNSW* res = clone_IndexHNSW(ihnsw);
         res->own_fields = true;

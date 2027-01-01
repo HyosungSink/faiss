@@ -25,6 +25,7 @@
 
 #include <faiss/MetricType.h>
 #include <faiss/gpu/GpuResources.h>
+#include <faiss/impl/FaissAssert.h>
 #include <faiss/gpu/utils/Tensor.cuh>
 
 #include <cuvs/distance/distance.hpp>
@@ -49,12 +50,28 @@ inline cuvs::distance::DistanceType metricFaissToCuvs(
             return cuvs::distance::DistanceType::LpUnexpanded;
         case MetricType::METRIC_Canberra:
             return cuvs::distance::DistanceType::Canberra;
-        case MetricType::METRIC_BrayCurtis:
-            return cuvs::distance::DistanceType::BrayCurtis;
         case MetricType::METRIC_JensenShannon:
             return cuvs::distance::DistanceType::JensenShannon;
+        case MetricType::METRIC_BrayCurtis:
+            FAISS_THROW_MSG(
+                    "BrayCurtis distance (METRIC_BrayCurtis) is not "
+                    "supported with cuVS enabled");
+        case MetricType::METRIC_Jaccard:
+            FAISS_THROW_MSG(
+                    "Jaccard similarity (METRIC_Jaccard) is not "
+                    "supported with cuVS enabled");
+        case MetricType::METRIC_NaNEuclidean:
+            FAISS_THROW_MSG(
+                    "NaNEuclidean distance (METRIC_NaNEuclidean) is not "
+                    "supported with cuVS enabled");
+        case MetricType::METRIC_GOWER:
+            FAISS_THROW_MSG(
+                    "Gower distance (METRIC_GOWER) is not "
+                    "supported with cuVS enabled");
         default:
-            RAFT_FAIL("Distance type not supported");
+            FAISS_THROW_FMT(
+                    "Distance type %d is not supported with cuVS enabled",
+                    static_cast<int>(metric));
     }
 }
 

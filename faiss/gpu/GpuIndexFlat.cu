@@ -19,6 +19,7 @@
 #include <limits>
 
 #if defined USE_NVIDIA_CUVS
+#include <faiss/gpu/utils/CuvsUtils.h>
 #include <faiss/gpu/impl/CuvsFlatIndex.cuh>
 #endif
 
@@ -96,6 +97,9 @@ void GpuIndexFlat::resetIndex_(int dims) {
 #if defined USE_NVIDIA_CUVS
 
     if (should_use_cuvs(config_)) {
+        // Reject metrics unsupported by cuVS upfront instead of failing on
+        // search.
+        metricFaissToCuvs(metric_type, true);
         data_.reset(new CuvsFlatIndex(
                 resources_.get(),
                 dims,
@@ -119,6 +123,19 @@ void GpuIndexFlat::resetIndex_(int dims) {
 
 void GpuIndexFlat::copyFrom(const faiss::IndexFlat* index) {
     DeviceScope scope(config_.device);
+
+#if defined USE_NVIDIA_CUVS
+    if (should_use_cuvs(config_)) {
+        // Validate before mutating metadata or releasing existing GPU data.
+        metricFaissToCuvs(index->metric_type, true);
+    }
+#else
+    if (should_use_cuvs(config_)) {
+        FAISS_THROW_MSG(
+                "cuVS has not been compiled into the current version so it "
+                "cannot be used.");
+    }
+#endif
 
     GpuIndex::copyFrom(index);
 

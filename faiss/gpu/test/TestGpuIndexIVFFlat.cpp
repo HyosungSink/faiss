@@ -23,11 +23,13 @@
 
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFFlat.h>
+#include <faiss/gpu/GpuCloner.h>
 #include <faiss/gpu/GpuIndexIVFFlat.h>
 #include <faiss/gpu/GpuIndicesOptions.h>
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/gpu/test/TestUtils.h>
 #include <faiss/gpu/utils/DeviceUtils.h>
+#include <faiss/impl/FaissException.h>
 #include <faiss/impl/IDSelector.h>
 #include <faiss/utils/distances.h>
 #include <gtest/gtest.h>
@@ -1060,6 +1062,74 @@ TEST(TestCuvsGpuIndexIVFFlat, IDSelector_L2) {
 
 TEST(TestCuvsGpuIndexIVFFlat, IDSelector_IP) {
     testIDSelectorIVFFlat(faiss::METRIC_INNER_PRODUCT);
+}
+
+TEST(TestCuvsGpuIndexIVFFlat, ReserveMemoryCloneThrowsCleanly) {
+    faiss::gpu::StandardGpuResources res;
+    res.noTempMemory();
+
+    const int dim = 16;
+    const int nlist = 4;
+    faiss::IndexFlatL2 quantizer(dim);
+    faiss::IndexIVFFlat cpuIndex(&quantizer, dim, nlist);
+    auto trainVecs = faiss::gpu::randVecs(32, dim);
+    cpuIndex.train(32, trainVecs.data());
+
+    faiss::gpu::GpuClonerOptions co;
+    co.use_cuvs = true;
+    co.reserveVecs = 128;
+
+    faiss::gpu::ToGpuCloner cloner(&res, 0, co);
+    EXPECT_THROW(cloner.clone_Index(&cpuIndex), faiss::FaissException);
+}
+
+struct UnclonableQuantizer : faiss::Index {
+    explicit UnclonableQuantizer(int d, faiss::idx_t nlist)
+            : faiss::Index(d, faiss::METRIC_L2) {
+        is_trained = true;
+        ntotal = nlist;
+    }
+
+    void add(faiss::idx_t, const float*) override {}
+    void reset() override {}
+    void search(
+            faiss::idx_t n,
+            const float*,
+            faiss::idx_t k,
+            float* distances,
+            faiss::idx_t* labels,
+            const faiss::SearchParameters* = nullptr) const override {
+        std::fill(distances, distances + n * k, 0.0f);
+        std::fill(labels, labels + n * k, 0);
+    }
+    void reconstruct_n(faiss::idx_t, faiss::idx_t n, float* recons)
+            const override {
+        std::fill(recons, recons + n * d, 0.0f);
+    }
+};
+
+TEST(TestCuvsGpuIndexIVFFlat, ShardedCloneCommonQuantizerThrowPreservesShard) {
+    faiss::gpu::StandardGpuResources res0;
+    faiss::gpu::StandardGpuResources res1;
+    res0.noTempMemory();
+    res1.noTempMemory();
+
+    const int dim = 16;
+    const int nlist = 4;
+    UnclonableQuantizer quantizer(dim, nlist);
+    faiss::IndexIVFFlat cpuIndex(&quantizer, dim, nlist);
+    cpuIndex.is_trained = true;
+
+    std::vector<faiss::gpu::GpuResourcesProvider*> provs = {&res0, &res1};
+    std::vector<int> devs = {0, 0};
+    faiss::gpu::GpuMultipleClonerOptions co;
+    co.shard = true;
+    co.common_ivf_quantizer = true;
+    co.use_cuvs = true;
+
+    faiss::gpu::ToGpuClonerMultiple cloner(provs, devs, co);
+    EXPECT_THROW(cloner.clone_Index(&cpuIndex), faiss::FaissException);
+    EXPECT_TRUE(cloner.shard);
 }
 #endif
 

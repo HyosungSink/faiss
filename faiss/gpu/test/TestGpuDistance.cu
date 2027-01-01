@@ -26,6 +26,7 @@
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/gpu/test/TestUtils.h>
 #include <faiss/gpu/utils/DeviceUtils.h>
+#include <faiss/impl/FaissException.h>
 #include <gtest/gtest.h>
 #include <faiss/gpu/utils/CopyUtils.cuh>
 #include <faiss/gpu/utils/Transpose.cuh>
@@ -560,6 +561,44 @@ TEST(TestGpuDistance, Jaccard) {
 TEST(TestGpuDistance, Jaccard_BF16) {
     testTransposition_bf16(false, false, faiss::MetricType::METRIC_Jaccard);
 }
+
+#if defined USE_NVIDIA_CUVS
+TEST(TestCuvsGpuDistance, BrayCurtisRejected) {
+    faiss::gpu::StandardGpuResources res;
+    res.noTempMemory();
+
+    const int dim = 16;
+    const int n = 8;
+    const int k = 4;
+    std::vector<float> vecs(n * dim, 0.5f);
+    std::vector<float> dists(n * k);
+    std::vector<faiss::idx_t> inds(n * k);
+
+    faiss::gpu::GpuDistanceParams args;
+    args.metric = faiss::MetricType::METRIC_BrayCurtis;
+    args.k = k;
+    args.dims = dim;
+    args.vectors = vecs.data();
+    args.vectorsRowMajor = true;
+    args.numVectors = n;
+    args.queries = vecs.data();
+    args.queriesRowMajor = true;
+    args.numQueries = n;
+    args.outDistances = dists.data();
+    args.outIndices = inds.data();
+    args.outIndicesType = faiss::gpu::IndicesDataType::I64;
+    args.use_cuvs = true;
+
+    try {
+        faiss::gpu::bfKnn(&res, args);
+        FAIL() << "Expected FaissException for BrayCurtis with cuVS";
+    } catch (const faiss::FaissException& ex) {
+        std::string msg(ex.what());
+        EXPECT_NE(msg.find("BrayCurtis"), std::string::npos) << msg;
+        EXPECT_NE(msg.find("cuVS"), std::string::npos) << msg;
+    }
+}
+#endif
 
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
